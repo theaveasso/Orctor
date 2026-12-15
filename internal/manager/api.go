@@ -29,7 +29,7 @@ func (a *Api) startTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if te.Task.Image == "" {
-		httpjson.Error(w, http.StatusBadRequest, "task need an image")
+		httpjson.Error(w, http.StatusBadRequest, "task needs an image")
 		return
 	}
 
