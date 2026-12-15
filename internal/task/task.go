@@ -3,8 +3,8 @@ package task
 import (
 	"time"
 
-	"github.com/docker/go-connections/nat"
 	"github.com/google/uuid"
+	"github.com/moby/moby/api/types/network"
 )
 
 type State int
@@ -17,18 +17,26 @@ const (
 	Failed
 )
 
-type Task struct {
-	ID            uuid.UUID
+type Config struct {
 	Name          string
-	State         State
 	Image         string
-	Memory        int
-	Disk          int
-	ExposedPorts  nat.PortSet
-	PortBindings  map[string]string
+	Cmd           []string
+	Env           []string
+	Cpu           float64
+	Memory        int64
+	Disk          int64
+	ExposedPorts  network.PortSet
 	RestartPolicy string
-	StartTime     time.Time
-	FinishTime    time.Time
+}
+
+type Task struct {
+	Config
+	ID           uuid.UUID
+	ContainerID  string
+	State        State
+	PortBindings map[string]string
+	StartTime    time.Time
+	FinishTime   time.Time
 }
 
 type TaskEvent struct {
