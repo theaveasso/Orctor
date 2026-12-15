@@ -2,8 +2,9 @@ package docker
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"log"
+	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
@@ -12,8 +13,6 @@ import (
 	"github.com/theaveasso/orctor/internal/runtime"
 	"github.com/theaveasso/orctor/internal/task"
 )
-
-var errTODO = errors.New("not implemented yet")
 
 type Docker struct {
 	client *client.Client
@@ -28,6 +27,8 @@ func New() (*Docker, error) {
 }
 
 func (d *Docker) Run(ctx context.Context, cfg task.Config) (string, error) {
+	start := time.Now()
+	log.Printf("docker pulling %s", cfg.Image)
 	resp, err := d.client.ImagePull(ctx, cfg.Image, client.ImagePullOptions{})
 	if err != nil {
 		return "", fmt.Errorf("docker pull %s: %w", cfg.Image, err)
@@ -36,6 +37,7 @@ func (d *Docker) Run(ctx context.Context, cfg task.Config) (string, error) {
 	if err := resp.Wait(ctx); err != nil {
 		return "", fmt.Errorf("docker pull %s: %w", cfg.Image, err)
 	}
+	log.Printf("docker pulled %s in %s", cfg.Image, time.Since(start).Round(time.Millisecond))
 
 	restart := cfg.RestartPolicy
 	if restart == "" {
