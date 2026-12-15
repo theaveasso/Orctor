@@ -1,0 +1,8 @@
+# Go
+/bin/
+*.exe
+*.test
+*.out
+
+# Local data
+*.db
