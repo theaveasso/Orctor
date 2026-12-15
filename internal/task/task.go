@@ -35,8 +35,8 @@ type Task struct {
 	ContainerID  string
 	State        State
 	PortBindings map[string]string
-	StartTime    time.Time
-	FinishTime   time.Time
+	StartTime    time.Time `json:",omitzero"`
+	FinishTime   time.Time `json:",omitzero"`
 }
 
 type TaskEvent struct {

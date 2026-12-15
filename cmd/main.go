@@ -3,13 +3,12 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/theaveasso/orctor/internal/runtime/docker"
-	"github.com/theaveasso/orctor/internal/task"
 	"github.com/theaveasso/orctor/internal/worker"
 )
 
@@ -17,37 +16,55 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	addr := os.Getenv("ORCTOR_ADDR")
+	if addr == "" {
+		addr = "localhost:5555"
+	}
+
 	rt, err := docker.New()
 	if err != nil {
 		log.Fatal(err)
 	}
+
 	w := worker.New("worker-1", rt)
+	api := &worker.Api{Worker: w}
 
-	t := task.Task{
-		ID:    uuid.New(),
-		State: task.Scheduled,
-		Config: task.Config{
-			Name:  "orctor-test-1",
-			Image: "strm/helloworld-http",
-		},
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           api.Routes(),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	log.Printf("starting task %s", t.ID)
-	w.AddTask(t)
-	if err := w.RunTask(ctx); err != nil {
+	go runTasks(ctx, w)
+
+	go func() {
+		log.Printf("worker API on http://%s", addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down")
+	shutDownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutDownCtx); err != nil {
 		log.Fatal(err)
 	}
+}
 
-	log.Println("running for 30s (Ctrl+C to stop early)")
-	select {
-	case <-time.After(30 * time.Second):
-	case <-ctx.Done():
-	}
+func runTasks(ctx context.Context, w *worker.Worker) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
 
-	log.Printf("stopping task %s", t.ID)
-	t.State = task.Completed
-	w.AddTask(t)
-	if err := w.RunTask(context.Background()); err != nil {
-		log.Fatal(err)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if err := w.RunTask(ctx); err != nil {
+				log.Printf("run task: %v", err)
+			}
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,11 +14,10 @@ import (
 	"github.com/theaveasso/orctor/internal/task"
 )
 
-// ErrInvalidTransition is returned by RunTask when the queued state can't
-// follow the state the worker already has for that task.
 var ErrInvalidTransition = errors.New("invalid state transition")
 
 type Worker struct {
+	mu        sync.Mutex
 	Name      string
 	Queue     queue.Queue[task.Task]
 	Db        map[uuid.UUID]*task.Task
@@ -34,6 +34,9 @@ func New(name string, rt runtime.Runtime) *Worker {
 }
 
 func (w *Worker) AddTask(t task.Task) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	w.Queue.Enqueue(t)
 }
 
@@ -46,12 +49,12 @@ func (w *Worker) StartTask(ctx context.Context, t task.Task) error {
 	}
 	if err != nil {
 		t.State = task.Failed
-		w.Db[t.ID] = &t
+		w.save(t)
 		return fmt.Errorf("start task %s: %w", t.ID, err)
 	}
 
 	t.State = task.Running
-	w.Db[t.ID] = &t
+	w.save(t)
 	log.Printf("task %s running in container %.12s", t.ID, t.ContainerID)
 	return nil
 }
@@ -63,14 +66,16 @@ func (w *Worker) StopTask(ctx context.Context, t task.Task) error {
 
 	t.FinishTime = time.Now().UTC()
 	t.State = task.Completed
-	w.Db[t.ID] = &t
+	w.save(t)
 	log.Printf("task %s stopped, container %.12s removed", t.ID, t.ContainerID)
 	return nil
 }
 
 func (w *Worker) RunTask(ctx context.Context) error {
+	w.mu.Lock()
 	queued, ok := w.Queue.Dequeue()
 	if !ok {
+		w.mu.Unlock()
 		return nil
 	}
 
@@ -79,9 +84,11 @@ func (w *Worker) RunTask(ctx context.Context) error {
 		persisted = &queued
 		w.Db[queued.ID] = persisted
 	}
+	current := *persisted
+	w.mu.Unlock()
 
-	if !task.ValidStateTransition(persisted.State, queued.State) {
-		return fmt.Errorf("worker task %s: %s -> %s: %w", queued.ID, persisted.State, queued.State, ErrInvalidTransition)
+	if !task.ValidStateTransition(current.State, queued.State) {
+		return fmt.Errorf("worker task %s: %s -> %s: %w", queued.ID, current.State, queued.State, ErrInvalidTransition)
 	}
 
 	switch queued.State {
@@ -94,6 +101,36 @@ func (w *Worker) RunTask(ctx context.Context) error {
 	}
 }
 
+func (w *Worker) GetTask(id uuid.UUID) (task.Task, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	t, seen := w.Db[id]
+	if !seen {
+		return task.Task{}, false
+	}
+
+	return *t, true
+}
+
+func (w *Worker) GetTasks() []task.Task {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	tasks := make([]task.Task, 0, len(w.Db))
+	for _, t := range w.Db {
+		tasks = append(tasks, *t)
+	}
+	return tasks
+}
+
 func (w *Worker) CollectStats() {
 	fmt.Println("TODO")
+}
+
+func (w *Worker) save(t task.Task) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.Db[t.ID] = &t
 }
