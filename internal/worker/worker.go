@@ -35,6 +35,24 @@ func New(name string, rt runtime.Runtime) *Worker {
 	}
 }
 
+func (w *Worker) Run(ctx context.Context) {
+	go w.CollectStats(ctx)
+
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if err := w.RunTask(ctx); err != nil {
+				log.Printf("run task: %v", err)
+			}
+		}
+	}
+}
+
 func (w *Worker) AddTask(t task.Task) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

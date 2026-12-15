@@ -18,7 +18,7 @@ import (
 
 var (
 	ErrNoWorkers = errors.New("no workers")
-	errRejected  = errors.New("worker reject task")
+	errRejected  = errors.New("worker rejected task")
 )
 
 type Manager struct {
@@ -45,6 +45,28 @@ func New(worker []string) *Manager {
 	}
 }
 
+// Run sends pending work every second and syncs with workers every updateEvery.
+func (m *Manager) Run(ctx context.Context, updateEvery time.Duration) {
+	send := time.NewTicker(time.Second)
+	update := time.NewTicker(updateEvery)
+	defer send.Stop()
+	defer update.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-send.C:
+			if err := m.SendWork(ctx); err != nil {
+				log.Printf("manager: %v", err)
+			}
+		case <-update.C:
+			m.UpdateTasks(ctx)
+		}
+	}
+}
+
+// selectWorker picks the next worker, round robin. Caller must hold m.mu.
 func (m *Manager) selectWorker() (string, error) {
 	if len(m.Workers) == 0 {
 		return "", ErrNoWorkers
@@ -70,52 +92,44 @@ func (m *Manager) UpdateTasks(ctx context.Context) {
 		}
 
 		m.mu.Lock()
-		for _, task := range tasks {
-			mt, ok := m.TaskDb[task.ID]
+		for _, t := range tasks {
+			mt, ok := m.TaskDb[t.ID]
 			if !ok {
-				continue
+				continue // not one of ours
 			}
-			mt.State = task.State
-			mt.StartTime = task.StartTime
-			mt.FinishTime = task.FinishTime
-			mt.ContainerID = task.ContainerID
+			mt.State = t.State
+			mt.StartTime = t.StartTime
+			mt.FinishTime = t.FinishTime
+			mt.ContainerID = t.ContainerID
 		}
 		m.mu.Unlock()
 	}
 }
 
+// SendWork sends one pending event: a start goes to the next worker,
+// a stop goes to the worker that already runs the task.
 func (m *Manager) SendWork(ctx context.Context) error {
 	m.mu.Lock()
 	taskEvent, ok := m.Pending.Dequeue()
+	m.mu.Unlock()
 	if !ok {
-		m.mu.Unlock()
 		return nil
 	}
-	worker, err := m.selectWorker()
-	m.mu.Unlock()
-	if err != nil {
-		m.AddTask(taskEvent) // put it back to queue
-		return err
+	if taskEvent.State == task.Completed {
+		return m.sendStop(ctx, taskEvent)
 	}
 
-	taskEvent.Task.State = task.Scheduled
-	if err := m.postTask(ctx, worker, taskEvent); err != nil {
-		if !errors.Is(err, errRejected) {
-			m.AddTask(taskEvent) // put it back to queue
-		}
-		return fmt.Errorf("manager send task %s to %s: %w", taskEvent.ID, worker, err)
-	}
+	return m.sendStart(ctx, taskEvent)
+}
 
+func (m *Manager) GetTask(id uuid.UUID) (task.Task, bool) {
 	m.mu.Lock()
-	task := taskEvent.Task
-	m.TaskDb[task.ID] = &task
-	m.EventDb[taskEvent.ID] = &taskEvent
-	m.WorkerTaskMap[worker] = append(m.WorkerTaskMap[worker], task.ID)
-	m.TaskWorkerMap[task.ID] = worker
-	m.mu.Unlock()
-
-	log.Printf("manager: sent task %s to %s", task.ID, worker)
-	return nil
+	defer m.mu.Unlock()
+	t, ok := m.TaskDb[id]
+	if !ok {
+		return task.Task{}, false
+	}
+	return *t, true
 }
 
 func (m *Manager) GetTasks() []task.Task {
@@ -178,4 +192,81 @@ func (m *Manager) getTasks(ctx context.Context, worker string) ([]task.Task, err
 		return nil, fmt.Errorf("manager decode tasks: %w", err)
 	}
 	return tasks, nil
+}
+
+// sendStart sends a new task to the next worker, round robin.
+func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
+	m.mu.Lock()
+	worker, err := m.selectWorker()
+	m.mu.Unlock()
+	if err != nil {
+		m.AddTask(te) // put it back on the queue
+		return err
+	}
+
+	te.Task.State = task.Scheduled
+	if err := m.postTask(ctx, worker, te); err != nil {
+		if !errors.Is(err, errRejected) {
+			m.AddTask(te) // worker down: try again later
+		}
+		return fmt.Errorf("manager send task %s to %s: %w", te.Task.ID, worker, err)
+	}
+
+	m.mu.Lock()
+	t := te.Task
+	m.TaskDb[t.ID] = &t
+	m.EventDb[te.ID] = &te
+	m.WorkerTaskMap[worker] = append(m.WorkerTaskMap[worker], t.ID)
+	m.TaskWorkerMap[t.ID] = worker
+	m.mu.Unlock()
+
+	log.Printf("manager: sent task %s to %s", t.ID, worker)
+	return nil
+}
+
+// sendStop asks the worker that runs the task to stop it.
+// A stop must never go round robin: only one worker has the container.
+func (m *Manager) sendStop(ctx context.Context, te task.TaskEvent) error {
+	m.mu.Lock()
+	worker, ok := m.TaskWorkerMap[te.Task.ID]
+	m.mu.Unlock()
+	if !ok {
+		// Not requeued: a task only gets a worker when its start succeeds,
+		// and the API only accepts stops for tasks in TaskDb, so this can't fix itself.
+		return fmt.Errorf("manager stop task %s: no worker has it", te.Task.ID)
+	}
+
+	if err := m.deleteTask(ctx, worker, te.Task.ID); err != nil {
+		if !errors.Is(err, errRejected) {
+			m.AddTask(te) // worker down: try again later
+		}
+		return fmt.Errorf("manager stop task %s on %s: %w", te.Task.ID, worker, err)
+	}
+
+	// TaskDb is not changed here: UpdateTasks brings back Completed
+	// once the worker has really stopped the container.
+	m.mu.Lock()
+	m.EventDb[te.ID] = &te
+	m.mu.Unlock()
+
+	log.Printf("manager: sent stop for task %s to %s", te.Task.ID, worker)
+	return nil
+}
+
+func (m *Manager) deleteTask(ctx context.Context, worker string, id uuid.UUID) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+worker+"/tasks/"+id.String(), nil)
+	if err != nil {
+		return err
+	}
+
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return err // network error: worker unreachable
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("%w: %s", errRejected, resp.Status)
+	}
+	return nil
 }

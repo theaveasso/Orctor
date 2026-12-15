@@ -2,112 +2,64 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/theaveasso/orctor/internal/config"
 	"github.com/theaveasso/orctor/internal/manager"
 	"github.com/theaveasso/orctor/internal/runtime/docker"
-	"github.com/theaveasso/orctor/internal/task"
 	"github.com/theaveasso/orctor/internal/worker"
 )
 
 func main() {
+	cfg, err := config.Load(os.Args[1:])
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-
-	addr := os.Getenv("ORCTOR_ADDR")
-	if addr == "" {
-		addr = "localhost:5555"
-	}
 
 	rt, err := docker.New()
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	w := worker.New("worker-1", rt)
-	api := &worker.Api{Worker: w}
-	m := manager.New([]string{addr})
-	for i := range 3 {
-		id := uuid.New()
-		m.AddTask(task.TaskEvent{
-			ID:        uuid.New(),
-			State:     task.Running,
-			Timestamp: time.Now().UTC(),
-			Task: task.Task{
-				Config: task.Config{Name: fmt.Sprintf("orctor-%d-%s", i, id.String()[:8]), Image: "strm/helloworld-http"},
-				ID:     id,
-				State:  task.Scheduled,
-			},
-		})
+	w := worker.New(cfg.Worker.Name, rt)
+	m := manager.New(cfg.Manager.Workers)
+
+	go w.Run(ctx)
+	go m.Run(ctx, cfg.Manager.UpdateEvery)
+
+	servers := []*http.Server{
+		serve("worker", cfg.Worker.Addr, (&worker.Api{Worker: w}).Routes()),
+		serve("manager", cfg.Manager.Addr, (&manager.Api{Manager: m}).Routes()),
 	}
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           api.Routes(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	go runTasks(ctx, w)
-	go runManager(ctx, m)
-	go w.CollectStats(ctx)
-
-	go func() {
-		log.Printf("worker API on http://%s", addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal(err)
-		}
-	}()
 
 	<-ctx.Done()
 	log.Println("shutting down")
-	shutDownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := srv.Shutdown(shutDownCtx); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func runTasks(ctx context.Context, w *worker.Worker) {
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			if err := w.RunTask(ctx); err != nil {
-				log.Printf("run task: %v", err)
-			}
+	for _, srv := range servers {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown %s: %v", srv.Addr, err)
 		}
 	}
 }
 
-func runManager(ctx context.Context, m *manager.Manager) {
-	send := time.NewTicker(time.Second)
-	update := time.NewTicker(15 * time.Second)
-	defer send.Stop()
-	defer update.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-send.C:
-			if err := m.SendWork(ctx); err != nil {
-				log.Printf("manager: %v", err)
-			}
-		case <-update.C:
-			m.UpdateTasks(ctx)
-			for _, t := range m.GetTasks() {
-				log.Printf("manager: task %s %s", t.ID, t.State)
-			}
+// serve starts an HTTP server in the background and returns it for Shutdown.
+func serve(name, addr string, h http.Handler) *http.Server {
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		log.Printf("%s API on http://%s", name, addr)
+		// ErrServerClosed is the normal result of Shutdown, not a failure.
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("%s API: %v", name, err)
 		}
-	}
+	}()
+	return srv
 }

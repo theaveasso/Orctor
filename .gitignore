@@ -6,3 +6,6 @@
 
 # Local data
 *.db
+
+# Local config (copy .env.example)
+.env
