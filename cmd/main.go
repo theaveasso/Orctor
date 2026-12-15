@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/theaveasso/orctor/internal/manager"
 	"github.com/theaveasso/orctor/internal/runtime/docker"
+	"github.com/theaveasso/orctor/internal/task"
 	"github.com/theaveasso/orctor/internal/worker"
 )
 
@@ -28,6 +32,20 @@ func main() {
 
 	w := worker.New("worker-1", rt)
 	api := &worker.Api{Worker: w}
+	m := manager.New([]string{addr})
+	for i := range 3 {
+		id := uuid.New()
+		m.AddTask(task.TaskEvent{
+			ID:        uuid.New(),
+			State:     task.Running,
+			Timestamp: time.Now().UTC(),
+			Task: task.Task{
+				Config: task.Config{Name: fmt.Sprintf("orctor-%d-%s", i, id.String()[:8]), Image: "strm/helloworld-http"},
+				ID:     id,
+				State:  task.Scheduled,
+			},
+		})
+	}
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -36,6 +54,7 @@ func main() {
 	}
 
 	go runTasks(ctx, w)
+	go runManager(ctx, m)
 	go w.CollectStats(ctx)
 
 	go func() {
@@ -65,6 +84,29 @@ func runTasks(ctx context.Context, w *worker.Worker) {
 		case <-tick.C:
 			if err := w.RunTask(ctx); err != nil {
 				log.Printf("run task: %v", err)
+			}
+		}
+	}
+}
+
+func runManager(ctx context.Context, m *manager.Manager) {
+	send := time.NewTicker(time.Second)
+	update := time.NewTicker(15 * time.Second)
+	defer send.Stop()
+	defer update.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-send.C:
+			if err := m.SendWork(ctx); err != nil {
+				log.Printf("manager: %v", err)
+			}
+		case <-update.C:
+			m.UpdateTasks(ctx)
+			for _, t := range m.GetTasks() {
+				log.Printf("manager: task %s %s", t.ID, t.State)
 			}
 		}
 	}
