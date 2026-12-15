@@ -18,6 +18,7 @@ func (a *Api) Routes() http.Handler {
 	mux.HandleFunc("POST /tasks", a.startTask)
 	mux.HandleFunc("GET /tasks", a.getTasks)
 	mux.HandleFunc("DELETE /tasks/{taskID}", a.deleteTask)
+	mux.HandleFunc("GET /stats", a.getStats)
 
 	return mux
 }
@@ -59,6 +60,10 @@ func (a *Api) deleteTask(w http.ResponseWriter, r *http.Request) {
 	a.Worker.AddTask(t)
 	log.Printf("worker-api: queued stop for task %s", id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Api) getStats(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.Worker.GetStats())
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

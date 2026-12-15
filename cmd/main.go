@@ -36,6 +36,7 @@ func main() {
 	}
 
 	go runTasks(ctx, w)
+	go w.CollectStats(ctx)
 
 	go func() {
 		log.Printf("worker API on http://%s", addr)

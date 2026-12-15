@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/theaveasso/orctor/internal/queue"
 	"github.com/theaveasso/orctor/internal/runtime"
+	"github.com/theaveasso/orctor/internal/stats"
 	"github.com/theaveasso/orctor/internal/task"
 )
 
@@ -23,6 +24,7 @@ type Worker struct {
 	Db        map[uuid.UUID]*task.Task
 	TaskCount int
 	Runtime   runtime.Runtime
+	stats     stats.Stats
 }
 
 func New(name string, rt runtime.Runtime) *Worker {
@@ -124,8 +126,33 @@ func (w *Worker) GetTasks() []task.Task {
 	return tasks
 }
 
-func (w *Worker) CollectStats() {
-	fmt.Println("TODO")
+func (w *Worker) GetStats() stats.Stats {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.stats
+}
+
+func (w *Worker) CollectStats(ctx context.Context) {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+
+	for {
+		s, err := stats.Get(ctx)
+		if err != nil {
+			log.Printf("worker-collect: %v", err)
+		} else {
+			w.mu.Lock()
+			s.TaskCount = w.runningTasks()
+			w.stats = s
+			w.mu.Unlock()
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 func (w *Worker) save(t task.Task) {
@@ -133,4 +160,14 @@ func (w *Worker) save(t task.Task) {
 	defer w.mu.Unlock()
 
 	w.Db[t.ID] = &t
+}
+
+func (w *Worker) runningTasks() int {
+	var count int
+	for _, t := range w.Db {
+		if t.State == task.Running {
+			count++
+		}
+	}
+	return count
 }
