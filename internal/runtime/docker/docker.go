@@ -44,7 +44,7 @@ func (d *Docker) Run(ctx context.Context, cfg task.Config) (string, error) {
 		restart = "no"
 	}
 
-	config := &container.Config{Image: cfg.Image, Cmd: cfg.Cmd, Env: cfg.Env}
+	config := &container.Config{Image: cfg.Image, Cmd: cfg.Cmd, Env: cfg.Env, ExposedPorts: cfg.ExposedPorts}
 	hostConfig := &container.HostConfig{
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyMode(restart)},
 		Resources: container.Resources{
@@ -84,16 +84,24 @@ func (d *Docker) Stop(ctx context.Context, containerID string) error {
 
 // Inspect asks Docker what state the container is in and maps it to
 // orctor's task.State.
-func (d *Docker) Inspect(ctx context.Context, containerID string) (task.State, error) {
+func (d *Docker) Inspect(ctx context.Context, containerID string) (runtime.Status, error) {
 	res, err := d.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		if cerrdefs.IsNotFound(err) {
-			return task.Failed, fmt.Errorf("docker inspect %s: container is gone %w", containerID, err)
+			return runtime.Status{State: task.Failed}, fmt.Errorf("docker inspect %s: container is gone %w", containerID, err)
 		}
-		return task.Failed, fmt.Errorf("docker inspect %s: %w", containerID, err)
+		return runtime.Status{State: task.Failed}, fmt.Errorf("docker inspect %s: %w", containerID, err)
 	}
 
-	s := res.Container.State
+	state, err := dockerState(res.Container.State, containerID)
+	if err != nil {
+		return runtime.Status{State: task.Failed}, fmt.Errorf("docker inspect %s: %w", containerID, err)
+	}
+
+	return runtime.Status{State: state, HostPorts: hostPorts(res.Container.NetworkSettings)}, nil
+}
+
+func dockerState(s *container.State, containerID string) (task.State, error) {
 	if s == nil {
 		return task.Failed, fmt.Errorf("docker inspect %s: no state returned", containerID)
 	}
@@ -114,6 +122,20 @@ func (d *Docker) Inspect(ctx context.Context, containerID string) (task.State, e
 	default:
 		return task.Failed, fmt.Errorf("docker inspect %s: unknown docker state %q", containerID, s.Status)
 	}
+}
+
+func hostPorts(ns *container.NetworkSettings) map[string]string {
+	out := map[string]string{}
+	if ns == nil {
+		return out
+	}
+
+	for port, binding := range ns.Ports {
+		if len(binding) > 0 {
+			out[port.String()] = binding[0].HostPort
+		}
+	}
+	return out
 }
 
 var _ runtime.Runtime = (*Docker)(nil)

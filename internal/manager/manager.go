@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -19,6 +22,11 @@ import (
 var (
 	ErrNoWorkers = errors.New("no workers")
 	errRejected  = errors.New("worker rejected task")
+)
+
+const (
+	maxRestarts  = 3
+	startupGrace = 10 * time.Second
 )
 
 type Manager struct {
@@ -47,6 +55,9 @@ func New(worker []string) *Manager {
 
 // Run sends pending work every second and syncs with workers every updateEvery.
 func (m *Manager) Run(ctx context.Context, updateEvery time.Duration) {
+	go m.doHealthChecks(ctx)
+	go m.healthLoop(ctx, 15*time.Second)
+
 	send := time.NewTicker(time.Second)
 	update := time.NewTicker(updateEvery)
 	defer send.Stop()
@@ -97,6 +108,7 @@ func (m *Manager) UpdateTasks(ctx context.Context) {
 			if !ok {
 				continue // not one of ours
 			}
+			mt.HostPorts = t.HostPorts
 			mt.State = t.State
 			mt.StartTime = t.StartTime
 			mt.FinishTime = t.FinishTime
@@ -231,8 +243,6 @@ func (m *Manager) sendStop(ctx context.Context, te task.TaskEvent) error {
 	worker, ok := m.TaskWorkerMap[te.Task.ID]
 	m.mu.Unlock()
 	if !ok {
-		// Not requeued: a task only gets a worker when its start succeeds,
-		// and the API only accepts stops for tasks in TaskDb, so this can't fix itself.
 		return fmt.Errorf("manager stop task %s: no worker has it", te.Task.ID)
 	}
 
@@ -243,13 +253,45 @@ func (m *Manager) sendStop(ctx context.Context, te task.TaskEvent) error {
 		return fmt.Errorf("manager stop task %s on %s: %w", te.Task.ID, worker, err)
 	}
 
-	// TaskDb is not changed here: UpdateTasks brings back Completed
-	// once the worker has really stopped the container.
 	m.mu.Lock()
 	m.EventDb[te.ID] = &te
 	m.mu.Unlock()
 
 	log.Printf("manager: sent stop for task %s to %s", te.Task.ID, worker)
+	return nil
+}
+
+func (m *Manager) checkHealth(ctx context.Context, t task.Task) error {
+	m.mu.Lock()
+	worker := m.TaskWorkerMap[t.ID]
+	m.mu.Unlock()
+
+	host, _, err := net.SplitHostPort(worker)
+	if err != nil {
+		return fmt.Errorf("worker address %q: %w", worker, err)
+	}
+	port := firstHostPort(t.HostPorts)
+	if port == "" {
+		return errors.New("no published port")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	url := "http://" + net.JoinHostPort(host, port) + t.HealthCheck
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", url, resp.Status)
+	}
 	return nil
 }
 
@@ -269,4 +311,79 @@ func (m *Manager) deleteTask(ctx context.Context, worker string, id uuid.UUID) e
 		return fmt.Errorf("%w: %s", errRejected, resp.Status)
 	}
 	return nil
+}
+
+func (m *Manager) healthLoop(ctx context.Context, every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			m.doHealthChecks(ctx)
+		}
+	}
+}
+
+func (m *Manager) doHealthChecks(ctx context.Context) {
+	for _, t := range m.GetTasks() {
+		if t.RestartCount >= maxRestarts {
+			continue
+		}
+		switch t.State {
+		case task.Failed:
+			// crashed: restart
+		case task.Running:
+			if t.HealthCheck == "" || len(t.HostPorts) == 0 || time.Since(t.StartTime) < startupGrace {
+				continue
+			}
+			err := m.checkHealth(ctx, t)
+			if err == nil {
+				continue
+			}
+			log.Printf("manager: task %s unhealthy: %v", t.ID, err)
+		default:
+			continue
+		}
+
+		if err := m.restartTask(ctx, t); err != nil {
+			log.Printf("manager: %v", err)
+		}
+	}
+}
+
+func (m *Manager) restartTask(ctx context.Context, t task.Task) error {
+	m.mu.Lock()
+	worker, ok := m.TaskWorkerMap[t.ID]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("restart task %s: no worker has it", t.ID)
+	}
+
+	t.State = task.Scheduled
+	te := task.TaskEvent{ID: uuid.New(), State: task.Running, Timestamp: time.Now().UTC(), Task: t}
+	if err := m.postTask(ctx, worker, te); err != nil {
+		return fmt.Errorf("restart task %s on %s: %w", t.ID, worker, err)
+	}
+
+	m.mu.Lock()
+	if mt, ok := m.TaskDb[t.ID]; ok {
+		mt.State = task.Scheduled
+		mt.RestartCount++
+	}
+	m.EventDb[te.ID] = &te
+	m.mu.Unlock()
+
+	log.Printf("manager: restarted task %s on %s (restart %d of %d)", t.ID, worker, t.RestartCount+1, maxRestarts)
+	return nil
+}
+
+func firstHostPort(ports map[string]string) string {
+	keys := slices.Sorted(maps.Keys(ports))
+	if len(keys) == 0 {
+		return ""
+	}
+	return ports[keys[0]]
 }

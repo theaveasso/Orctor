@@ -1,0 +1,7 @@
+{
+  "Task": {
+    "Image": "timboring/echo-server:latest",
+    "ExposedPorts": { "7777/tcp": {} },
+    "HealthCheck": "/healthfail"
+  }
+}

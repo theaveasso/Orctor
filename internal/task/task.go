@@ -27,6 +27,7 @@ type Config struct {
 	Disk          int64
 	ExposedPorts  network.PortSet
 	RestartPolicy string
+	HealthCheck   string
 }
 
 type Task struct {
@@ -34,7 +35,8 @@ type Task struct {
 	ID           uuid.UUID
 	ContainerID  string
 	State        State
-	PortBindings map[string]string
+	HostPorts    map[string]string
+	RestartCount int
 	StartTime    time.Time `json:",omitzero"`
 	FinishTime   time.Time `json:",omitzero"`
 }

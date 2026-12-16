@@ -37,6 +37,7 @@ func New(name string, rt runtime.Runtime) *Worker {
 
 func (w *Worker) Run(ctx context.Context) {
 	go w.CollectStats(ctx)
+	go w.syncLoop(ctx, 5*time.Second)
 
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -113,6 +114,18 @@ func (w *Worker) RunTask(ctx context.Context) error {
 
 	switch queued.State {
 	case task.Scheduled:
+		if current.ContainerID != "" {
+			w.mu.Lock()
+			w.Db[queued.ID].State = task.Scheduled
+			w.mu.Unlock()
+
+			if err := w.Runtime.Stop(ctx, current.ContainerID); err != nil {
+				return fmt.Errorf("worker restart task %s: remove old container: %w", queued.ID, err)
+			}
+		}
+		queued.ContainerID = ""
+		queued.HostPorts = nil
+		queued.FinishTime = time.Time{}
 		return w.StartTask(ctx, queued)
 	case task.Completed:
 		return w.StopTask(ctx, *persisted)
@@ -170,6 +183,53 @@ func (w *Worker) CollectStats(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
+	}
+}
+
+func (w *Worker) syncLoop(ctx context.Context, every time.Duration) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			w.syncTasks(ctx)
+		}
+	}
+}
+
+func (w *Worker) syncTasks(ctx context.Context) {
+	w.mu.Lock()
+	var runnings []task.Task
+	for _, t := range w.Db {
+		if t.State == task.Running {
+			runnings = append(runnings, *t)
+		}
+	}
+	w.mu.Unlock()
+
+	for _, t := range runnings {
+		st, err := w.Runtime.Inspect(ctx, t.ContainerID)
+		if err != nil {
+			log.Printf("worker: inspect task %s: %v", t.ID, err)
+		}
+
+		w.mu.Lock()
+		cur, ok := w.Db[t.ID]
+		if !ok || cur.State != task.Running {
+			w.mu.Unlock()
+			continue
+		}
+
+		cur.HostPorts = st.HostPorts
+		if st.State != task.Running {
+			cur.State = st.State
+			cur.FinishTime = time.Now().UTC()
+			log.Printf("worker: task %s container %.12s is %s", t.ID, t.ContainerID, st.State)
+		}
+		w.mu.Unlock()
 	}
 }
 

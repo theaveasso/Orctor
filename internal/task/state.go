@@ -5,9 +5,9 @@ import "slices"
 var transitions = map[State][]State{
 	Pending:   {Scheduled},
 	Scheduled: {Scheduled, Running, Failed},
-	Running:   {Running, Completed, Failed},
+	Running:   {Running, Scheduled, Completed, Failed},
 	Completed: {},
-	Failed:    {},
+	Failed:    {Scheduled},
 }
 
 func ValidStateTransition(src, dst State) bool {
