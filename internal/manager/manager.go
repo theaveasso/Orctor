@@ -1,9 +1,7 @@
 package manager
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -15,15 +13,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/theaveasso/orctor/internal/httpjson"
 	"github.com/theaveasso/orctor/internal/node"
 	"github.com/theaveasso/orctor/internal/queue"
 	"github.com/theaveasso/orctor/internal/scheduler"
-	"github.com/theaveasso/orctor/internal/stats"
 	"github.com/theaveasso/orctor/internal/task"
-)
-
-var (
-	errRejected = errors.New("worker rejected task")
+	workerclient "github.com/theaveasso/orctor/internal/worker/client"
 )
 
 const (
@@ -33,6 +28,7 @@ const (
 
 type Manager struct {
 	mu        sync.Mutex
+	workers   map[string]*workerclient.Client
 	client    *http.Client
 	scheduler scheduler.Scheduler
 	nodes     []node.Node
@@ -47,13 +43,17 @@ type Manager struct {
 
 func New(workers []string, s scheduler.Scheduler) *Manager {
 	n := make([]node.Node, len(workers))
+	hc := &http.Client{Timeout: 10 * time.Second}
+	wc := make(map[string]*workerclient.Client, len(workers))
 	for i, w := range workers {
 		n[i] = node.Node{Name: w}
+		wc[w] = workerclient.New(w, hc)
 	}
 	return &Manager{
 		client:    &http.Client{Timeout: 10 * time.Second},
 		scheduler: s,
 		nodes:     n,
+		workers:   wc,
 
 		TaskDb:        make(map[uuid.UUID]*task.Task),
 		EventDb:       make(map[uuid.UUID]*task.TaskEvent),
@@ -104,7 +104,7 @@ func (m *Manager) AddTask(taskEvent task.TaskEvent) {
 
 func (m *Manager) UpdateTasks(ctx context.Context) {
 	for _, worker := range m.Workers {
-		tasks, err := m.getTasks(ctx, worker)
+		tasks, err := m.workers[worker].GetTasks(ctx)
 		if err != nil {
 			log.Printf("manager: update from %s: %v", worker, err)
 			continue
@@ -124,7 +124,7 @@ func (m *Manager) UpdateTasks(ctx context.Context) {
 		}
 		m.mu.Unlock()
 
-		s, err := m.getStats(ctx, worker)
+		s, err := m.workers[worker].GetStats(ctx)
 		if err != nil {
 			log.Printf("manager: stats from %s: %v", worker, err)
 			continue
@@ -211,58 +211,6 @@ func (m *Manager) GetTasks() []task.Task {
 	return tasks
 }
 
-func (m *Manager) postTask(ctx context.Context, worker string, taskEvent task.TaskEvent) error {
-	body, err := json.Marshal(taskEvent)
-	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+worker+"/tasks", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusCreated {
-		var e struct {
-			Error string `json:"error"`
-		}
-		json.NewDecoder(resp.Body).Decode(&e)
-		return fmt.Errorf("%w: %s: %s", errRejected, resp.Status, e.Error)
-	}
-	return nil
-}
-
-func (m *Manager) getTasks(ctx context.Context, worker string) ([]task.Task, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+worker+"/tasks", nil)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manager GET /tasks: %s", resp.Status)
-	}
-
-	var tasks []task.Task
-	if err := json.NewDecoder(resp.Body).Decode(&tasks); err != nil {
-		return nil, fmt.Errorf("manager decode tasks: %w", err)
-	}
-	return tasks, nil
-}
-
-// sendStart sends a new task to the next worker, round robin.
 func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
 	m.mu.Lock()
 	worker, err := m.selectWorker(te.Task)
@@ -273,9 +221,9 @@ func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
 	}
 
 	te.Task.State = task.Scheduled
-	if err := m.postTask(ctx, worker, te); err != nil {
-		if !errors.Is(err, errRejected) {
-			m.AddTask(te) // worker down: try again later
+	if err := m.workers[worker].StartTask(ctx, te); err != nil {
+		if httpjson.Retryable(err) {
+			m.AddTask(te)
 		}
 		return fmt.Errorf("manager send task %s to %s: %w", te.Task.ID, worker, err)
 	}
@@ -293,8 +241,6 @@ func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
 	return nil
 }
 
-// sendStop asks the worker that runs the task to stop it.
-// A stop must never go round robin: only one worker has the container.
 func (m *Manager) sendStop(ctx context.Context, te task.TaskEvent) error {
 	m.mu.Lock()
 	worker, ok := m.TaskWorkerMap[te.Task.ID]
@@ -303,8 +249,8 @@ func (m *Manager) sendStop(ctx context.Context, te task.TaskEvent) error {
 		return fmt.Errorf("manager stop task %s: no worker has it", te.Task.ID)
 	}
 
-	if err := m.deleteTask(ctx, worker, te.Task.ID); err != nil {
-		if !errors.Is(err, errRejected) {
+	if err := m.workers[worker].StopTask(ctx, te.Task.ID); err != nil {
+		if httpjson.Retryable(err) {
 			m.AddTask(te) // worker down: try again later
 		}
 		return fmt.Errorf("manager stop task %s on %s: %w", te.Task.ID, worker, err)
@@ -334,38 +280,9 @@ func (m *Manager) checkHealth(ctx context.Context, t task.Task) error {
 
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-
 	url := "http://" + net.JoinHostPort(host, port) + t.HealthCheck
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s: %s", url, resp.Status)
-	}
-	return nil
-}
-
-func (m *Manager) deleteTask(ctx context.Context, worker string, id uuid.UUID) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, "http://"+worker+"/tasks/"+id.String(), nil)
-	if err != nil {
-		return err
-	}
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return err // network error: worker unreachable
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("%w: %s", errRejected, resp.Status)
+	if err := httpjson.Do(ctx, m.client, http.MethodGet, url, nil, nil, http.StatusOK); err != nil {
+		return fmt.Errorf("GET %s: %w", url, err)
 	}
 	return nil
 }
@@ -421,7 +338,7 @@ func (m *Manager) restartTask(ctx context.Context, t task.Task) error {
 
 	t.State = task.Scheduled
 	te := task.TaskEvent{ID: uuid.New(), State: task.Running, Timestamp: time.Now().UTC(), Task: t}
-	if err := m.postTask(ctx, worker, te); err != nil {
+	if err := m.workers[worker].StartTask(ctx, te); err != nil {
 		return fmt.Errorf("restart task %s on %s: %w", t.ID, worker, err)
 	}
 
@@ -435,28 +352,6 @@ func (m *Manager) restartTask(ctx context.Context, t task.Task) error {
 
 	log.Printf("manager: restarted task %s on %s (restart %d of %d)", t.ID, worker, t.RestartCount+1, maxRestarts)
 	return nil
-}
-
-func (m *Manager) getStats(ctx context.Context, worker string) (stats.Stats, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+worker+"/stats", nil)
-	if err != nil {
-		return stats.Stats{}, err
-	}
-
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return stats.Stats{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return stats.Stats{}, fmt.Errorf("GET /stats: %s", resp.Status)
-	}
-	var s stats.Stats
-	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
-		return stats.Stats{}, fmt.Errorf("decode stats: %w", err)
-	}
-	return s, nil
 }
 
 func firstHostPort(ports map[string]string) string {
