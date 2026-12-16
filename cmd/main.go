@@ -12,6 +12,7 @@ import (
 	"github.com/theaveasso/orctor/internal/config"
 	"github.com/theaveasso/orctor/internal/manager"
 	"github.com/theaveasso/orctor/internal/runtime/docker"
+	"github.com/theaveasso/orctor/internal/scheduler"
 	"github.com/theaveasso/orctor/internal/worker"
 )
 
@@ -26,11 +27,15 @@ func main() {
 
 	rt, err := docker.New()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("config: %v", err)
 	}
 
+	s, err := scheduler.New(cfg.Manager.Scheduler)
+	if err != nil {
+		log.Fatal(err)
+	}
 	w := worker.New(cfg.Worker.Name, rt)
-	m := manager.New(cfg.Manager.Workers)
+	m := manager.New(cfg.Manager.Workers, s)
 
 	go w.Run(ctx)
 	go m.Run(ctx, cfg.Manager.UpdateEvery)

@@ -15,13 +15,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/theaveasso/orctor/internal/node"
 	"github.com/theaveasso/orctor/internal/queue"
+	"github.com/theaveasso/orctor/internal/scheduler"
+	"github.com/theaveasso/orctor/internal/stats"
 	"github.com/theaveasso/orctor/internal/task"
 )
 
 var (
-	ErrNoWorkers = errors.New("no workers")
-	errRejected  = errors.New("worker rejected task")
+	errRejected = errors.New("worker rejected task")
 )
 
 const (
@@ -30,9 +32,10 @@ const (
 )
 
 type Manager struct {
-	mu         sync.Mutex
-	client     *http.Client
-	nextWorker int
+	mu        sync.Mutex
+	client    *http.Client
+	scheduler scheduler.Scheduler
+	nodes     []node.Node
 
 	Pending       queue.Queue[task.TaskEvent]
 	TaskDb        map[uuid.UUID]*task.Task
@@ -42,12 +45,19 @@ type Manager struct {
 	TaskWorkerMap map[uuid.UUID]string
 }
 
-func New(worker []string) *Manager {
+func New(workers []string, s scheduler.Scheduler) *Manager {
+	n := make([]node.Node, len(workers))
+	for i, w := range workers {
+		n[i] = node.Node{Name: w}
+	}
 	return &Manager{
-		client:        &http.Client{Timeout: 10 * time.Second},
+		client:    &http.Client{Timeout: 10 * time.Second},
+		scheduler: s,
+		nodes:     n,
+
 		TaskDb:        make(map[uuid.UUID]*task.Task),
 		EventDb:       make(map[uuid.UUID]*task.TaskEvent),
-		Workers:       worker,
+		Workers:       workers,
 		WorkerTaskMap: make(map[string][]uuid.UUID),
 		TaskWorkerMap: make(map[uuid.UUID]string),
 	}
@@ -78,14 +88,12 @@ func (m *Manager) Run(ctx context.Context, updateEvery time.Duration) {
 }
 
 // selectWorker picks the next worker, round robin. Caller must hold m.mu.
-func (m *Manager) selectWorker() (string, error) {
-	if len(m.Workers) == 0 {
-		return "", ErrNoWorkers
+func (m *Manager) selectWorker(t task.Task) (string, error) {
+	n, err := scheduler.Select(m.scheduler, t, m.nodes)
+	if err != nil {
+		return "", err
 	}
-
-	worker := m.Workers[m.nextWorker%len(m.Workers)]
-	m.nextWorker++
-	return worker, nil
+	return n.Name, nil
 }
 
 func (m *Manager) AddTask(taskEvent task.TaskEvent) {
@@ -106,7 +114,7 @@ func (m *Manager) UpdateTasks(ctx context.Context) {
 		for _, t := range tasks {
 			mt, ok := m.TaskDb[t.ID]
 			if !ok {
-				continue // not one of ours
+				continue
 			}
 			mt.HostPorts = t.HostPorts
 			mt.State = t.State
@@ -115,6 +123,54 @@ func (m *Manager) UpdateTasks(ctx context.Context) {
 			mt.ContainerID = t.ContainerID
 		}
 		m.mu.Unlock()
+
+		s, err := m.getStats(ctx, worker)
+		if err != nil {
+			log.Printf("manager: stats from %s: %v", worker, err)
+			continue
+		}
+		m.mu.Lock()
+		if n := m.node(worker); n != nil {
+			n.Cores = s.CpuCores
+			n.Memory = int64(s.MemTotal)
+			n.Disk = int64(s.DiskFree)
+		}
+		m.mu.Unlock()
+	}
+	m.recountAllocation()
+}
+
+func (m *Manager) node(name string) *node.Node {
+	for i := range m.nodes {
+		if m.nodes[i].Name == name {
+			return &m.nodes[i]
+		}
+	}
+	return nil
+}
+
+func (m *Manager) recountAllocation() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for i := range m.nodes {
+		n := &m.nodes[i]
+		n.CpuAllocated = 0
+		n.MemoryAllocated = 0
+		n.TaskCount = 0
+
+		for _, tuuid := range m.WorkerTaskMap[n.Name] {
+			t, ok := m.TaskDb[tuuid]
+			if !ok || t == nil {
+				continue
+			}
+			if t.State != task.Scheduled && t.State != task.Running {
+				continue
+			}
+			n.CpuAllocated += t.Cpu
+			n.MemoryAllocated += t.Memory
+			n.TaskCount++
+		}
 	}
 }
 
@@ -209,7 +265,7 @@ func (m *Manager) getTasks(ctx context.Context, worker string) ([]task.Task, err
 // sendStart sends a new task to the next worker, round robin.
 func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
 	m.mu.Lock()
-	worker, err := m.selectWorker()
+	worker, err := m.selectWorker(te.Task)
 	m.mu.Unlock()
 	if err != nil {
 		m.AddTask(te) // put it back on the queue
@@ -232,6 +288,7 @@ func (m *Manager) sendStart(ctx context.Context, te task.TaskEvent) error {
 	m.TaskWorkerMap[t.ID] = worker
 	m.mu.Unlock()
 
+	m.recountAllocation()
 	log.Printf("manager: sent task %s to %s", t.ID, worker)
 	return nil
 }
@@ -378,6 +435,28 @@ func (m *Manager) restartTask(ctx context.Context, t task.Task) error {
 
 	log.Printf("manager: restarted task %s on %s (restart %d of %d)", t.ID, worker, t.RestartCount+1, maxRestarts)
 	return nil
+}
+
+func (m *Manager) getStats(ctx context.Context, worker string) (stats.Stats, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+worker+"/stats", nil)
+	if err != nil {
+		return stats.Stats{}, err
+	}
+
+	resp, err := m.client.Do(req)
+	if err != nil {
+		return stats.Stats{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return stats.Stats{}, fmt.Errorf("GET /stats: %s", resp.Status)
+	}
+	var s stats.Stats
+	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
+		return stats.Stats{}, fmt.Errorf("decode stats: %w", err)
+	}
+	return s, nil
 }
 
 func firstHostPort(ports map[string]string) string {

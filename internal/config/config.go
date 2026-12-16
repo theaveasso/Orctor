@@ -27,6 +27,7 @@ type Manager struct {
 	Addr        string        // where the manager API listens, host:port
 	Workers     []string      // worker APIs the manager sends tasks to
 	UpdateEvery time.Duration // how often the manager polls workers
+	Scheduler   string
 }
 
 func Load(args []string) (Config, error) {
@@ -40,6 +41,7 @@ func Load(args []string) (Config, error) {
 	fset.StringVar(&c.Worker.Name, "worker-name", env("ORCTOR_WORKER_NAME", "worker-1"), "worker name")
 	fset.StringVar(&c.Worker.Addr, "worker-addr", env("ORCTOR_WORKER_ADDR", "localhost:5555"), "worker API listen address")
 	fset.StringVar(&c.Manager.Addr, "manager-addr", env("ORCTOR_MANAGER_ADDR", "localhost:5556"), "manager API listen address")
+	fset.StringVar(&c.Manager.Scheduler, "manager-scheduler", env("ORCTOR_MANAGER_SCHEDULER", "roundrobin"), "roundrobin or epvm")
 
 	workers := fset.String("manager-workers", env("ORCTOR_MANAGER_WORKERS", ""),
 		"comma-separated worker addresses (default: the local worker)")

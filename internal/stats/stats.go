@@ -17,7 +17,8 @@ type Stats struct {
 	DiskTotal       uint64
 	DiskFree        uint64
 	DiskUsedPercent float64
-	CPUPercent      float64
+	CpuPercent      float64
+	CpuCores        int
 	TaskCount       int
 	CollectedAt     time.Time
 }
@@ -38,6 +39,11 @@ func Get(ctx context.Context) (Stats, error) {
 		return Stats{}, fmt.Errorf("stats-cpu: %w", err)
 	}
 
+	cores, err := cpu.CountsWithContext(ctx, true)
+	if err != nil {
+		return Stats{}, fmt.Errorf("stats-cpu-count: %w", err)
+	}
+
 	return Stats{
 		MemTotal:        m.Total,
 		MemAvailable:    m.Available,
@@ -45,7 +51,8 @@ func Get(ctx context.Context) (Stats, error) {
 		DiskTotal:       d.Total,
 		DiskFree:        d.Free,
 		DiskUsedPercent: d.UsedPercent,
-		CPUPercent:      c[0],
+		CpuPercent:      c[0],
+		CpuCores:        cores,
 		CollectedAt:     time.Now().UTC(),
 	}, nil
 }

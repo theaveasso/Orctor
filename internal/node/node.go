@@ -2,12 +2,10 @@ package node
 
 type Node struct {
 	Name            string
-	IP              string
 	Cores           int
-	Memory          int
-	MemoryAllocated int
-	Disk            int
-	DiskAllocated   int
-	Role            string
+	Memory          int64
+	MemoryAllocated int64
+	Disk            int64
+	CpuAllocated    float64
 	TaskCount       int
 }
